@@ -3,7 +3,18 @@ duplicate finder
 
 This is my first major project in python using PYQT5 for a GUI. I am hoping to make it both a GUI and CLI application.
 
-run dupefinder.py for GUI
-CLI usage: run as python CLI with | dupefinder.py infolder outfolder #ofcores | (entering more than your max cores, or an invalid number will set core count to 1)
+Install PyQt5, then run `python DupeFindermultiprocess.py` for the GUI or use the command line:
 
-packages used: PyQt5, PyQt5.QtCore, glob, hashlib, shutil, time, multiprocessing, sys, math
+```
+python DupeFindermultiprocess.py INPUT_FOLDER OUTPUT_FOLDER CORES
+```
+
+Choose two different existing folders. The program moves duplicate files into the
+output folder. An invalid core count falls back to one worker.
+
+The scan stops before moving files if a read fails or a destination name already
+exists. If a move fails, check both folders before retrying. Earlier moves are
+not rolled back. The CLI returns 1 for a folder or file error and 2 for missing
+or extra arguments.
+
+Run `python -m unittest -v` to test with temporary folders.

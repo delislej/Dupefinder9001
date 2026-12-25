@@ -3,12 +3,11 @@
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import QRunnable, QThreadPool, QTimer
 import hashlib
-import glob
+import os
+import queue
 import shutil
-import time
 import multiprocessing
 import sys
-import math
 
 
 class Worker(QRunnable):
@@ -26,88 +25,54 @@ class Worker(QRunnable):
 
 
 def generate_file_md5(filepath, blocksize=128*2**20):
-    # function to take a file, and stream it per 10mbit to calculate the md5 rather than loading HUGE file into ram
+    """Hash in blocks, propagating read errors to the parent process."""
     m = hashlib.md5()
-    try:
-        with open(filepath, "rb") as f:
-            while True:
-                buf = f.read(blocksize)
-                if not buf:
-                    break
-                m.update(buf)
-        return m.hexdigest()
-    except IOError:
-        print("FILEIO error!")
-        return 0
+    with open(filepath, "rb") as f:
+        for block in iter(lambda: f.read(blocksize), b""):
+            m.update(block)
+    return m.hexdigest()
 
 
-def fileChecker(inp, outp, cores, doneq):
-    # make our list of files and set duplicates to 0
-    files = []
-    dupes = 0
+def fileChecker(inp, outp, cores, progress=None):
+    for label, folder in (("Input", inp), ("Output", outp)):
+        if not folder or not os.path.isdir(folder):
+            raise ValueError("{} folder does not exist: {}".format(label, folder))
+    if os.path.samefile(inp, outp):
+        raise ValueError("Input and output must be different folders")
+    if not os.access(outp, os.W_OK | os.X_OK):
+        raise PermissionError("Cannot write to output folder: {}".format(outp))
 
-    # detect GUI or CLI and set parameters
-    if len(sys.argv) == 1:
-        path = inp
-        outpath = outp
-        nprocs = cores
-    else:
-        path = sys.argv[1] + "/"
-        outpath = sys.argv[2] + "/"
-        if sys.argv[3] > multiprocessing.cpu_count() or sys.argv[3] < 1 :
-            nprocs = 1
-        else:
-            nprocs = sys.argv[3]
+    # List the literal directory so a bracket in its name is not a glob pattern.
+    with os.scandir(inp) as entries:
+        files = sorted(entry.path for entry in entries
+                       if "." in entry.name and not entry.name.startswith(".")
+                       and entry.is_file(follow_symlinks=False))
 
-    # Find all of the files using glob
-    for file in glob.glob(path + "*.*"):
-        files.append(file)
-    print("Found " + str(len(files)) + " files" + "\nchecking files! this might take some time.")
-    doneq.put(35)
-    # split up work based on the number of cores selected
-    chunksize = int(math.ceil(len(files) / float(nprocs)))
-    procs = []
-    out_q = multiprocessing.Queue()
+    print("Found {} files".format(len(files)))
+    seen = set()
+    moves = []
+    if files:
+        # Pool results propagate read errors to this process. A failed worker
+        # previously left the parent waiting for a queue item that never came.
+        with multiprocessing.get_context("spawn").Pool(min(cores, len(files))) as pool:
+            for index, digest in enumerate(pool.imap(generate_file_md5, files)):
+                if digest in seen:
+                    source = files[index]
+                    target = os.path.join(outp, os.path.basename(source))
+                    if os.path.lexists(target):
+                        raise FileExistsError("Destination already exists: {}".format(target))
+                    moves.append(source)
+                seen.add(digest)
+                if progress:
+                    progress(99 * (index + 1) // len(files))
 
-    # spawn child processes to crunch our md5s for each file
-    for i in range(nprocs):
-        p = multiprocessing.Process(target=checker, args=(files[chunksize * i:chunksize * (i + 1)], out_q, doneq, len(files)))
-        procs.append(p)
-        p.start()
-
-    md5map = {}
-    lists = []
-    # build list from our child processes
-    for x in range(nprocs):
-        lists.append(out_q.get())
-    for x in range(nprocs):
-        # for each process that exists
-        for i in lists[x]:
-            # Read its list of file:md5 to see if it is in the map
-            if str(i[0:16]) in md5map:
-                # if found in map, move to duplicate folder, increase duplicate count
-                dupes += 1
-                file = i[33:]
-                out = outpath + i[33+len(path):]
-                shutil.move(file, out)
-                # add some progress to our progress bar
-                if doneq.full():
-                    while doneq.full():
-                        time.sleep(.1)
-                doneq.put(65 / len(files))
-            else:
-                # if not found in map, add to map for quick searching later
-                md5map[i[0:16]] = i[16:]
-                # add some progress to our progress bar
-                if doneq.full():
-                    print("full Q")
-                    continue
-                else:
-                    doneq.put(65 / len(files))
-    for p in procs:
-        p.join()
-    doneq.put(100)
-    print("found " +str(dupes) + " duplicates, moving files and cleaning up!")
+    # Finish all reads and destination checks before moving the first file.
+    for source in moves:
+        # Passing the directory lets shutil check for an existing name again.
+        if not os.path.isdir(outp):
+            raise NotADirectoryError("Output folder is missing: {}".format(outp))
+        shutil.move(source, outp)
+    print("Moved {} duplicates".format(len(moves)))
 
 
 class EmittingStream(QtCore.QObject):
@@ -122,39 +87,29 @@ class EmittingStream(QtCore.QObject):
 
 
 class Ui_Dialog(object):
-    inFolder = ""
-    outFolder = ""
 
     def __init__(self, parent=None, **kwargs):
         self.threadpool = QThreadPool()
-        # Install the custom output stream for PyQt5, but nor for CLI
-        # create our multiprocess queue to track progress bar amount
-        self.done_q = multiprocessing.Queue()
-        self.done_q.maxsize = 1024
-
-        if len(sys.argv) == 1:
-            sys.stdout = EmittingStream(textWritten=self.normalOutputWritten)
+        self.done_q = queue.Queue()
+        sys.stdout = EmittingStream(textWritten=self.normalOutputWritten)
 
     def __del__(self):
-        # Restore sys.stdout
         sys.stdout = sys.__stdout__
 
-    def start(self):
-        # function that worker thread executes
-        fileChecker(self.inFolder, self.outFolder, self.coresSelector.value(), self.done_q)
-
+    def start(self, source, target, cores):
+        try:
+            fileChecker(source, target, cores, self.done_q.put)
+        except (OSError, ValueError) as exc:
+            print("Error: {}".format(exc))
+            self.done_q.put(None)
+        else:
+            self.done_q.put(100)
 
     def threader(self):
-        # make worker thread
-        # Pass the function to execute
         self.progressBar.setValue(0)
-        if self.inFolder == "" or self.outFolder == "":
-            print("make sure to select the folders!")
-            return
-        print("starting")
-        print("Using " + str(self.coresSelector.value()) + " cores")
-        self.worker = Worker(self.start)
-        # Execute
+        self.pushButton.setEnabled(False)
+        self.worker = Worker(self.start, self.startpath.text(), self.wheretopath.text(),
+                             self.coresSelector.value())
         self.threadpool.start(self.worker)
         self.timer = QTimer()
         self.timer.timeout.connect(self.updateProgbar)
@@ -223,67 +178,60 @@ class Ui_Dialog(object):
         _translate = QtCore.QCoreApplication.translate
         Dialog.setWindowTitle(_translate("Dialog", "DuperFinder 9001"))
         self.pushButton.setText(_translate("Dialog", "Find dupes!"))
-        self.startpath.setText(_translate("Dialog", "Please select a folder"))
-        self.wheretopath.setText(_translate("Dialog", "Please select an output folder"))
+        self.startpath.setPlaceholderText(_translate("Dialog", "Please select a folder"))
+        self.wheretopath.setPlaceholderText(_translate("Dialog", "Please select an output folder"))
         self.input.setText(_translate("Dialog", "select folder"))
         self.output.setText(_translate("Dialog", "Output folder"))
         self.label.setText(_translate("Dialog", "Cores"))
 
     def inputFolderSelect(self):
-        # save path from selection dialogue
-        Ui_Dialog.inFolder = str(QtWidgets.QFileDialog.getExistingDirectory(None, "Select Directory")+"/")
-        self.startpath.setText(Ui_Dialog.inFolder)
+        folder = QtWidgets.QFileDialog.getExistingDirectory(None, "Select Directory")
+        if folder:
+            self.startpath.setText(folder)
 
     def outputFolderSelect(self):
-        # save path from selection dialogue
-        Ui_Dialog.outFolder = str(QtWidgets.QFileDialog.getExistingDirectory(None, "Select Directory")+"/")
-        self.wheretopath.setText(Ui_Dialog.outFolder)
+        folder = QtWidgets.QFileDialog.getExistingDirectory(None, "Select Directory")
+        if folder:
+            self.wheretopath.setText(folder)
 
     def updateProgbar(self):
+        while True:
+            try:
+                progress = self.done_q.get_nowait()
+            except queue.Empty:
+                return
+            self.progressBar.setValue(progress or 0)
+            if progress is None or progress == 100:
+                self.timer.stop()
+                self.pushButton.setEnabled(True)
+                return
 
-        if self.done_q.empty():
-            pass
-        progress = self.done_q.get()
-        if progress+self.progressBar.value() >= 100:
-            self.progressBar.setValue(100)
-            self.timer.stop()
-            print("finished!")
-            return
-        else:
-            self.progressBar.setValue((progress+self.progressBar.value()))
 
-
-def checker(files, inQ, doneq, total):
-    # push a list of dict file:md5 to shared queue
-    prog = 0
-    md5s = []
-    for file in files:
-        md5_returned = generate_file_md5(file)
-        md5s.append(md5_returned + " " + file)
-
-        if doneq.full():
-            print("full Q!")
-            time.sleep(.1)
-        else:
-            prog += (65/total)
-
-        if prog > 1:
-            doneq.put(prog)
-            prog = 0
-
-    inQ.put(md5s)
+def run_cli(args):
+    if len(args) != 3:
+        print("Usage: DupeFindermultiprocess.py INPUT OUTPUT CORES", file=sys.stderr)
+        return 2
+    try:
+        cores = int(args[2])
+    except ValueError:
+        cores = 1
+    if not 1 <= cores <= multiprocessing.cpu_count():
+        cores = 1
+    try:
+        fileChecker(args[0], args[1], cores)
+    except (OSError, ValueError) as exc:
+        print("Error: {}".format(exc), file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if len(sys.argv) > 1:
+        sys.exit(run_cli(sys.argv[1:]))
     app = QtWidgets.QApplication(sys.argv)
     Dialog = QtWidgets.QDialog()
     ui = Ui_Dialog()
     ui.setupUi(Dialog)
-    if len(sys.argv) == 1:
-        Dialog.show()
-    else:
-        ui.threader()
+    Dialog.show()
     sys.exit(app.exec_())
-
-
